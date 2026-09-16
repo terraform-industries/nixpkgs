@@ -1,0 +1,429 @@
+diff --git a/compiler/rustc_ast_lowering/src/index.rs b/compiler/rustc_ast_lowering/src/index.rs
+index be0a1d4..51bc3a1 100644
+--- a/compiler/rustc_ast_lowering/src/index.rs
++++ b/compiler/rustc_ast_lowering/src/index.rs
+@@ -98,7 +98,7 @@ impl<'a, 'hir> NodeCollector<'a, 'hir> {
+                     hir_id.owner,
+                 )
+             }
+-            if self.tcx.sess.opts.incremental.is_some()
++            if self.tcx.sess.is_incremental()
+                 && span.parent().is_none()
+                 && !span.is_dummy()
+             {
+diff --git a/compiler/rustc_ast_lowering/src/lib.rs b/compiler/rustc_ast_lowering/src/lib.rs
+index 13971bd..0babd1a 100644
+--- a/compiler/rustc_ast_lowering/src/lib.rs
++++ b/compiler/rustc_ast_lowering/src/lib.rs
+@@ -997,7 +997,7 @@ impl<'hir, R: ResolverAstLoweringExt<'hir>> LoweringContext<'_, 'hir, R> {
+ 
+     fn span_lowerer(&self) -> SpanLowerer {
+         SpanLowerer {
+-            is_incremental: self.tcx.sess.opts.incremental.is_some(),
++            is_incremental: self.tcx.sess.is_incremental(),
+             def_id: self.current_hir_id_owner.def_id,
+         }
+     }
+diff --git a/compiler/rustc_expand/src/expand.rs b/compiler/rustc_expand/src/expand.rs
+index 9f5a014..14f5afc 100644
+--- a/compiler/rustc_expand/src/expand.rs
++++ b/compiler/rustc_expand/src/expand.rs
+@@ -674,7 +674,7 @@ impl<'a, 'b> MacroExpander<'a, 'b> {
+                 .resolver
+                 .visit_ast_fragment_with_placeholders(self.cx.current_expansion.id, &fragment);
+ 
+-            if self.cx.sess.opts.incremental.is_some() {
++            if self.cx.sess.is_incremental() {
+                 for (invoc, _) in invocations.iter_mut() {
+                     let expn_id = invoc.expansion_data.id;
+                     let parent_def = self.cx.resolver.invocation_parent(expn_id);
+diff --git a/compiler/rustc_interface/src/passes.rs b/compiler/rustc_interface/src/passes.rs
+index ab61ba6..a8cbe72 100644
+--- a/compiler/rustc_interface/src/passes.rs
++++ b/compiler/rustc_interface/src/passes.rs
+@@ -1290,8 +1290,11 @@ pub(crate) fn start_codegen<'tcx>(
+     let crate_info = CrateInfo::new(tcx, codegen_backend.target_cpu(tcx.sess));
+ 
+     let codegen = tcx.sess.time("codegen_crate", || {
+-        if tcx.sess.opts.unstable_opts.no_codegen || !tcx.sess.opts.output_types.should_codegen() {
+-            // Skip crate items and just output metadata in -Z no-codegen mode.
++        if tcx.sess.opts.cg.metadata_only
++            || tcx.sess.opts.unstable_opts.no_codegen
++            || !tcx.sess.opts.output_types.should_codegen()
++        {
++            // Skip crate items and just output metadata in -C metadata-only and -Z no-codegen mode.
+             tcx.sess.dcx().abort_if_errors();
+ 
+             // Linker::link will skip join_codegen in case of a CodegenResults Any value.
+diff --git a/compiler/rustc_interface/src/queries.rs b/compiler/rustc_interface/src/queries.rs
+index 170393f..71abd34 100644
+--- a/compiler/rustc_interface/src/queries.rs
++++ b/compiler/rustc_interface/src/queries.rs
+@@ -97,6 +97,12 @@ impl Linker {
+         // any more, we can finalize it (which involves renaming it)
+         rustc_incremental::finalize_session_directory(sess, self.crate_hash);
+ 
++        // The metadata has been written and the incremental session, if any,
++        // is complete; a full build of the same crate can pick it up from here.
++        if sess.opts.cg.metadata_only {
++            return;
++        }
++
+         if !sess
+             .opts
+             .output_types
+diff --git a/compiler/rustc_interface/src/tests.rs b/compiler/rustc_interface/src/tests.rs
+index 417cde1..8168260 100644
+--- a/compiler/rustc_interface/src/tests.rs
++++ b/compiler/rustc_interface/src/tests.rs
+@@ -583,6 +583,7 @@ fn test_codegen_options_tracking_hash() {
+     untracked!(default_linker_libraries, true);
+     untracked!(dlltool, Some(PathBuf::from("custom_dlltool.exe")));
+     untracked!(extra_filename, String::from("extra-filename"));
++    untracked!(frontend_cache, Some(String::from("abc")));
+     untracked!(incremental, Some(String::from("abc")));
+     untracked!(inline_threshold, Some(0xf007ba11));
+     // `link_arg` is omitted because it just forwards to `link_args`.
+@@ -590,6 +591,7 @@ fn test_codegen_options_tracking_hash() {
+     untracked!(link_self_contained, LinkSelfContained::on());
+     untracked!(linker, Some(PathBuf::from("linker")));
+     untracked!(linker_flavor, Some(LinkerFlavorCli::Gcc));
++    untracked!(metadata_only, true);
+     untracked!(no_stack_check, true);
+     untracked!(remark, Passes::Some(vec![String::from("pass1"), String::from("pass2")]));
+     untracked!(rpath, true);
+diff --git a/compiler/rustc_metadata/src/fs.rs b/compiler/rustc_metadata/src/fs.rs
+index 1eaad26..a53bc32 100644
+--- a/compiler/rustc_metadata/src/fs.rs
++++ b/compiler/rustc_metadata/src/fs.rs
+@@ -1,9 +1,13 @@
++use std::ops::Deref;
+ use std::path::{Path, PathBuf};
+ use std::{fs, io};
+ 
++use rustc_data_structures::owned_slice::slice_owned;
+ use rustc_data_structures::temp_dir::MaybeTempDir;
+ use rustc_fs_util::TempDirBuilder;
++use rustc_middle::dep_graph::WorkProductId;
+ use rustc_middle::ty::TyCtxt;
++use rustc_span::def_id::LOCAL_CRATE;
+ use rustc_session::Session;
+ use rustc_session::config::{CrateType, OutFileName, OutputType};
+ use rustc_session::output::filename_for_metadata;
+@@ -12,7 +16,28 @@ use crate::errors::{
+     BinaryOutputToTty, FailedCopyToStdout, FailedCreateEncodedMetadata, FailedCreateFile,
+     FailedCreateTempdir, FailedWriteError,
+ };
+-use crate::{EncodedMetadata, encode_metadata};
++use crate::rmeta::MetadataBlob;
++use crate::{EncodedMetadata, METADATA_HEADER, encode_metadata};
++
++/// The metadata a `-C metadata-only` build left in the frontend cache, if it
++/// describes exactly this crate. A build resumed from that cache reuses it
++/// instead of encoding again: what gets encoded depends in small ways on how
++/// much of the frontend ran, and dependents that compiled against the cached
++/// metadata must find the same crate hash in the final library.
++fn cached_metadata(tcx: TyCtxt<'_>) -> Option<PathBuf> {
++    if tcx.sess.opts.cg.frontend_cache.is_none() {
++        return None;
++    }
++    let work_product =
++        tcx.dep_graph.previous_work_product(&WorkProductId::from_cgu_name("metadata"))?;
++    let path = tcx.sess.incr_comp_session_dir().join(work_product.saved_files.get("rmeta")?);
++    let bytes = fs::read(&path).ok()?;
++    if !bytes.starts_with(METADATA_HEADER) {
++        return None;
++    }
++    let blob = MetadataBlob::new(slice_owned(bytes, Deref::deref)).ok()?;
++    (blob.get_root().hash() == tcx.crate_hash(LOCAL_CRATE)).then_some(path)
++}
+ 
+ // FIXME(eddyb) maybe include the crate name in this?
+ pub const METADATA_FILENAME: &str = "lib.rmeta";
+@@ -55,7 +80,14 @@ pub fn encode_and_write_metadata(tcx: TyCtxt<'_>) -> EncodedMetadata {
+     };
+ 
+     if tcx.needs_metadata() {
+-        encode_metadata(tcx, &metadata_filename, metadata_stub_filename.as_deref());
++        match cached_metadata(tcx) {
++            Some(cached) if metadata_stub_filename.is_none() => {
++                fs::copy(&cached, &metadata_filename).unwrap_or_else(|err| {
++                    tcx.dcx().emit_fatal(FailedCreateFile { filename: &metadata_filename, err });
++                });
++            }
++            _ => encode_metadata(tcx, &metadata_filename, metadata_stub_filename.as_deref()),
++        }
+     } else {
+         // Always create a file at `metadata_filename`, even if we have nothing to write to it.
+         // This simplifies the creation of the output `out_filename` when requested.
+diff --git a/compiler/rustc_metadata/src/rmeta/encoder.rs b/compiler/rustc_metadata/src/rmeta/encoder.rs
+index 8bf919d..0eabbfa 100644
+--- a/compiler/rustc_metadata/src/rmeta/encoder.rs
++++ b/compiler/rustc_metadata/src/rmeta/encoder.rs
+@@ -1876,7 +1876,7 @@ impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
+         // save the query traffic.
+         if tcx.sess.opts.output_types.should_codegen()
+             && tcx.sess.opts.optimize != OptLevel::No
+-            && tcx.sess.opts.incremental.is_none()
++            && !tcx.sess.is_incremental()
+         {
+             for &local_def_id in tcx.mir_keys(()) {
+                 if let DefKind::AssocFn | DefKind::Fn = tcx.def_kind(local_def_id) {
+diff --git a/compiler/rustc_middle/src/hir/map.rs b/compiler/rustc_middle/src/hir/map.rs
+index 450b9d6..2771be8 100644
+--- a/compiler/rustc_middle/src/hir/map.rs
++++ b/compiler/rustc_middle/src/hir/map.rs
+@@ -1168,7 +1168,7 @@ pub(super) fn crate_hash(tcx: TyCtxt<'_>, _: LocalCrate) -> Svh {
+         upstream_crates.hash_stable(&mut hcx, &mut stable_hasher);
+         source_file_names.hash_stable(&mut hcx, &mut stable_hasher);
+         debugger_visualizers.hash_stable(&mut hcx, &mut stable_hasher);
+-        if tcx.sess.opts.incremental.is_some() {
++        if tcx.sess.is_incremental() {
+             let definitions = tcx.untracked().definitions.freeze();
+             let mut owner_spans: Vec<_> = tcx
+                 .hir_crate_items(())
+@@ -1191,7 +1191,15 @@ pub(super) fn crate_hash(tcx: TyCtxt<'_>, _: LocalCrate) -> Svh {
+         // and combining it with other hashes here.
+         resolutions.visibilities_for_hashing.hash_stable(&mut hcx, &mut stable_hasher);
+         with_metavar_spans(|mspans| {
+-            mspans.freeze_and_get_read_spans().hash_stable(&mut hcx, &mut stable_hasher);
++            // Which spans get read depends on how much of the frontend actually
++            // ran, and a build resumed from `-C frontend-cache` runs less of it
++            // than the build that filled the cache; hashing every span keeps
++            // the crate hash the same between the two.
++            if tcx.sess.opts.cg.frontend_cache.is_some() {
++                mspans.freeze_and_get_spans().hash_stable(&mut hcx, &mut stable_hasher);
++            } else {
++                mspans.freeze_and_get_read_spans().hash_stable(&mut hcx, &mut stable_hasher);
++            }
+         });
+         stable_hasher.finish()
+     });
+diff --git a/compiler/rustc_middle/src/mono.rs b/compiler/rustc_middle/src/mono.rs
+index 3909db8..8451fd9 100644
+--- a/compiler/rustc_middle/src/mono.rs
++++ b/compiler/rustc_middle/src/mono.rs
+@@ -176,7 +176,7 @@ impl<'tcx> MonoItem<'tcx> {
+             if tcx.sess.opts.optimize == OptLevel::No {
+                 return InstantiationMode::GloballyShared { may_conflict: false };
+             }
+-            if tcx.sess.opts.incremental.is_none() {
++            if !tcx.sess.is_incremental() {
+                 return InstantiationMode::LocalCopy;
+             }
+             return opt_incr_drop_glue_mode(tcx, ty);
+diff --git a/compiler/rustc_middle/src/ty/mod.rs b/compiler/rustc_middle/src/ty/mod.rs
+index bc971d7..8fd1329 100644
+--- a/compiler/rustc_middle/src/ty/mod.rs
++++ b/compiler/rustc_middle/src/ty/mod.rs
+@@ -2178,7 +2178,7 @@ impl<'tcx> TyCtxt<'tcx> {
+     ) -> Result<&'tcx FnAbi<'tcx, Ty<'tcx>>, &'tcx FnAbiError<'tcx>> {
+         // Only deduce attrs in full, optimized builds. Otherwise, avoid the query system overhead
+         // of ever invoking the `fn_abi_of_instance_raw` query.
+-        if self.sess.opts.optimize != OptLevel::No && self.sess.opts.incremental.is_none() {
++        if self.sess.opts.optimize != OptLevel::No && !self.sess.is_incremental() {
+             self.fn_abi_of_instance_raw(query)
+         } else {
+             self.fn_abi_of_instance_no_deduced_attrs(query)
+diff --git a/compiler/rustc_mir_transform/src/cross_crate_inline.rs b/compiler/rustc_mir_transform/src/cross_crate_inline.rs
+index 53aa5f4..ad73917 100644
+--- a/compiler/rustc_mir_transform/src/cross_crate_inline.rs
++++ b/compiler/rustc_mir_transform/src/cross_crate_inline.rs
+@@ -70,7 +70,7 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
+ 
+     // Don't do any inference when incremental compilation is enabled; the additional inlining that
+     // inference permits also creates more work for small edits.
+-    if tcx.sess.opts.incremental.is_some() {
++    if tcx.sess.is_incremental() {
+         return false;
+     }
+ 
+diff --git a/compiler/rustc_mir_transform/src/deduce_param_attrs.rs b/compiler/rustc_mir_transform/src/deduce_param_attrs.rs
+index ad94c23..95f9ee3 100644
+--- a/compiler/rustc_mir_transform/src/deduce_param_attrs.rs
++++ b/compiler/rustc_mir_transform/src/deduce_param_attrs.rs
+@@ -177,7 +177,7 @@ pub(super) fn deduced_param_attrs<'tcx>(
+ ) -> &'tcx [DeducedParamAttrs] {
+     // This computation is unfortunately rather expensive, so don't do it unless we're optimizing.
+     // Also skip it in incremental mode.
+-    if tcx.sess.opts.optimize == OptLevel::No || tcx.sess.opts.incremental.is_some() {
++    if tcx.sess.opts.optimize == OptLevel::No || tcx.sess.is_incremental() {
+         return &[];
+     }
+ 
+diff --git a/compiler/rustc_mir_transform/src/inline.rs b/compiler/rustc_mir_transform/src/inline.rs
+index afcea32..96499f4 100644
+--- a/compiler/rustc_mir_transform/src/inline.rs
++++ b/compiler/rustc_mir_transform/src/inline.rs
+@@ -50,7 +50,7 @@ impl<'tcx> crate::MirPass<'tcx> for Inline {
+             0 | 1 => false,
+             2 => {
+                 (sess.opts.optimize == OptLevel::More || sess.opts.optimize == OptLevel::Aggressive)
+-                    && sess.opts.incremental == None
++                    && !sess.is_incremental()
+             }
+             _ => true,
+         }
+diff --git a/compiler/rustc_monomorphize/src/partitioning.rs b/compiler/rustc_monomorphize/src/partitioning.rs
+index 6f9795f..9bd007b 100644
+--- a/compiler/rustc_monomorphize/src/partitioning.rs
++++ b/compiler/rustc_monomorphize/src/partitioning.rs
+@@ -202,7 +202,7 @@ where
+     I: Iterator<Item = MonoItem<'tcx>>,
+ {
+     let mut codegen_units = UnordMap::default();
+-    let is_incremental_build = cx.tcx.sess.opts.incremental.is_some();
++    let is_incremental_build = cx.tcx.sess.is_incremental();
+     let mut internalization_candidates = UnordSet::default();
+ 
+     // Determine if monomorphizations instantiated in this crate will be made
+@@ -396,7 +396,7 @@ fn merge_codegen_units<'tcx>(
+     // the `compiler_builtins` crate sets `codegen-units = 10000` and it's
+     // critical they aren't merged. Also, some tests use explicit small values
+     // and likewise won't work if small CGUs are merged.
+-    while cx.tcx.sess.opts.incremental.is_none()
++    while !cx.tcx.sess.is_incremental()
+         && matches!(cx.tcx.sess.codegen_units(), CodegenUnits::Default(_))
+         && codegen_units.len() > 1
+         && codegen_units.iter().any(|cgu| cgu.size_estimate() < NON_INCR_MIN_CGU_SIZE)
+@@ -659,7 +659,7 @@ fn characteristic_def_id_of_mono_item<'tcx>(
+ 
+             if let Some((impl_def_id, DefKind::Impl { of_trait })) = assoc_parent {
+                 if of_trait
+-                    && tcx.sess.opts.incremental.is_some()
++                    && tcx.sess.is_incremental()
+                     && tcx.is_lang_item(tcx.impl_trait_id(impl_def_id), LangItem::Drop)
+                 {
+                     // Put `Drop::drop` into the same cgu as `drop_in_place`
+diff --git a/compiler/rustc_session/src/config.rs b/compiler/rustc_session/src/config.rs
+index e4ef1d4..4701d97 100644
+--- a/compiler/rustc_session/src/config.rs
++++ b/compiler/rustc_session/src/config.rs
+@@ -2490,7 +2490,13 @@ pub fn build_session_options(early_dcx: &mut EarlyDiagCtxt, matches: &getopts::M
+         early_dcx.early_warn(format!("number of threads was capped at {}", parse::MAX_THREADS_CAP));
+     }
+ 
+-    let incremental = cg.incremental.as_ref().map(PathBuf::from);
++    let incremental = match (&cg.incremental, &cg.frontend_cache) {
++        (Some(_), Some(_)) => {
++            early_dcx.early_fatal("`-C incremental` and `-C frontend-cache` cannot be combined")
++        }
++        (Some(dir), None) | (None, Some(dir)) => Some(PathBuf::from(dir)),
++        (None, None) => None,
++    };
+ 
+     if cg.profile_generate.enabled() && cg.profile_use.is_some() {
+         early_dcx.early_fatal("options `-C profile-generate` and `-C profile-use` are exclusive");
+diff --git a/compiler/rustc_session/src/options.rs b/compiler/rustc_session/src/options.rs
+index 027a704..d35cb5e 100644
+--- a/compiler/rustc_session/src/options.rs
++++ b/compiler/rustc_session/src/options.rs
+@@ -2113,6 +2113,10 @@ options! {
+         "emit bitcode in rlibs (default: yes)"),
+     extra_filename: String = (String::new(), parse_string, [UNTRACKED],
+         "extra data to put in each output filename"),
++    frontend_cache: Option<String> = (None, parse_opt_string, [UNTRACKED],
++        "save the frontend's dependency graph and query results in this directory, \
++        or resume from an earlier run with the same arguments, without any other \
++        effect of -C incremental"),
+     force_frame_pointers: FramePointer = (FramePointer::MayOmit, parse_frame_pointer, [TRACKED],
+         "force use of the frame pointers"),
+     #[rustc_lint_opt_deny_field_access("use `Session::must_emit_unwind_tables` instead of this field")]
+@@ -2159,6 +2163,10 @@ options! {
+         "perform LLVM link-time optimizations"),
+     metadata: Vec<String> = (Vec::new(), parse_list, [TRACKED],
+         "metadata to mangle symbol names with"),
++    metadata_only: bool = (false, parse_no_value, [UNTRACKED],
++        "stop after writing the crate metadata; the frontend runs exactly as for \
++        a full build, so the rmeta is the same and an incremental session can be \
++        resumed by a full build"),
+     no_prepopulate_passes: bool = (false, parse_no_value, [TRACKED],
+         "give an empty list of passes to the pass manager"),
+     no_redzone: Option<bool> = (None, parse_opt_bool, [TRACKED],
+diff --git a/compiler/rustc_session/src/session.rs b/compiler/rustc_session/src/session.rs
+index a9e7f15..00c6e26 100644
+--- a/compiler/rustc_session/src/session.rs
++++ b/compiler/rustc_session/src/session.rs
+@@ -801,6 +801,14 @@ impl Session {
+ 
+     /// Returns the number of codegen units that should be used for this
+     /// compilation
++    /// Whether this is an incremental build in the `-C incremental` sense.
++    /// `-C frontend-cache` drives the same dependency graph and query cache
++    /// machinery (so `opts.incremental` is set) but keeps everything else,
++    /// from the crate hash to codegen decisions, as in a regular build.
++    pub fn is_incremental(&self) -> bool {
++        self.opts.incremental.is_some() && self.opts.cg.frontend_cache.is_none()
++    }
++
+     pub fn codegen_units(&self) -> CodegenUnits {
+         if let Some(n) = self.opts.cli_forced_codegen_units {
+             return CodegenUnits::User(n);
+@@ -812,7 +820,7 @@ impl Session {
+         // If incremental compilation is turned on, we default to a high number
+         // codegen units in order to reduce the "collateral damage" small
+         // changes cause.
+-        if self.opts.incremental.is_some() {
++        if self.is_incremental() {
+             return CodegenUnits::Default(256);
+         }
+ 
+diff --git a/compiler/rustc_span/src/lib.rs b/compiler/rustc_span/src/lib.rs
+index 97de708..dc5e7bc 100644
+--- a/compiler/rustc_span/src/lib.rs
++++ b/compiler/rustc_span/src/lib.rs
+@@ -224,6 +224,11 @@ impl MetavarSpansMap {
+     pub fn freeze_and_get_read_spans(&self) -> UnordMap<Span, Span> {
+         self.0.freeze().items().filter(|(_, (_, b))| *b).map(|(s1, (s2, _))| (*s1, *s2)).collect()
+     }
++
++    /// Freeze the set, and return all spans, whether they have been read or not.
++    pub fn freeze_and_get_spans(&self) -> UnordMap<Span, Span> {
++        self.0.freeze().items().map(|(s1, (s2, _))| (*s1, *s2)).collect()
++    }
+ }
+ 
+ #[inline]
+diff --git a/src/doc/rustc/src/codegen-options/index.md b/src/doc/rustc/src/codegen-options/index.md
+index 7af1029..9f70bde 100644
+--- a/src/doc/rustc/src/codegen-options/index.md
++++ b/src/doc/rustc/src/codegen-options/index.md
+@@ -194,6 +194,16 @@ incremental files will be stored.
+ 
+ Using incremental compilation inhibits certain optimizations (for example by increasing the amount of codegen units) and is therefore not recommended for release builds.
+ 
++## incremental-full-codegen
++
++With [`-C incremental`](#incremental), this flag makes the compiler take the
++same codegen decisions as a non-incremental build: cross-crate inlining is
++inferred, MIR inlining and parameter attribute deduction are on, and codegen
++units are merged the same way. The incremental session then only serves as a cache for the frontend.
++Use it when a build system resumes a session created by a
++[`-C metadata-only`](#metadata-only) build and wants the code quality of a
++regular build.
++
+ ## inline-threshold
+ 
+ This option is deprecated and does nothing.
+@@ -425,6 +435,21 @@ takes a space-separated list of strings. Mangled symbols will incorporate a
+ hash of the metadata. This may be used, for example, to differentiate symbols
+ between two different versions of the same crate being linked.
+ 
++## metadata-only
++
++This flag stops the compiler once it has written the crate metadata (see
++`--emit=metadata`), skipping codegen and linking. Unlike `--emit=metadata` on
++its own, the frontend runs exactly as it would for the requested outputs, so
++with `--emit=metadata,link` the `.rmeta` file is identical to the one a full
++build writes, including the MIR of generic and inlinable functions. The flag is
++not part of the crate hash and not part of the incremental session state, so a
++full build with the same arguments can link against the result and can resume
++an incremental session (`-C incremental`) that a metadata-only build created.
++
++This is meant for build systems that run the compiler in separate steps: the
++metadata-only step unblocks dependents while the full build of the same crate
++still runs.
++
+ ## no-prepopulate-passes
+ 
+ This flag tells the pass manager to use an empty list of passes, instead of the
